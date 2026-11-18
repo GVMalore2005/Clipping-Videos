@@ -1,0 +1,28 @@
+{
+  "name": "cutline-desktop",
+  "version": "1.0.0",
+  "description": "Cutline Studio personal desktop application for AI Shorts clipping and 9:16 vertical export.",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
+  },
+  "build": {
+    "appId": "app.cutline.studio",
+    "productName": "Cutline Studio",
+    "mac": {
+      "category": "public.app-category.video"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": "AppImage"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

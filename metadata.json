@@ -1,0 +1,6 @@
+{
+  "name": "Cutline",
+  "description": "Minimalist AI YouTube Shorts clipper that extracts engaging vertical segments with synced captions, upload recommendations, and cloud storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

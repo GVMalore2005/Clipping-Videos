@@ -1,0 +1,102 @@
+/**
+ * Security Rule Verification Harness for "Dirty Dozen" Payloads.
+ * Documents expected PERMISSION_DENIED outcomes for adversarial mutations.
+ */
+
+export const dirtyDozenPayloads = [
+  {
+    name: '01_unauthenticated_create',
+    auth: null,
+    operation: 'create',
+    path: '/projects/proj_1',
+    data: { id: 'proj_1', ownerId: 'user_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '02_unverified_email_spoof',
+    auth: { uid: 'user_1', token: { email_verified: false } },
+    operation: 'create',
+    path: '/projects/proj_1',
+    data: { id: 'proj_1', ownerId: 'user_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '03_identity_spoofing',
+    auth: { uid: 'attacker_uid', token: { email_verified: true } },
+    operation: 'create',
+    path: '/projects/proj_1',
+    data: { id: 'proj_1', ownerId: 'victim_uid' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '04_shadow_field_injection',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'create',
+    path: '/projects/proj_1',
+    data: { id: 'proj_1', ownerId: 'user_1', isAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '05_timestamp_forgery',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'create',
+    path: '/projects/proj_1',
+    data: { id: 'proj_1', ownerId: 'user_1', createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '06_id_poisoning',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'create',
+    path: `/projects/${'a'.repeat(200)}`,
+    data: { id: 'a'.repeat(200), ownerId: 'user_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '07_orphaned_subcollection_write',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'create',
+    path: '/projects/missing_proj/clips/clip_1',
+    data: { id: 'clip_1', projectId: 'missing_proj', ownerId: 'user_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '08_cross_tenant_list_scraping',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'list',
+    path: '/projects',
+    queryOwnerId: 'victim_uid',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '09_users_pii_enumeration',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'list',
+    path: '/users',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '10_value_poisoning_on_update',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'update',
+    path: '/projects/proj_1/clips/clip_1',
+    data: { captionStyle: 'malicious_style' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11_immutable_owner_tampering',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'update',
+    path: '/projects/proj_1',
+    data: { ownerId: 'other_user' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '12_post_terminal_mutation',
+    auth: { uid: 'user_1', token: { email_verified: true } },
+    operation: 'update',
+    path: '/projects/archived_proj',
+    data: { title: 'Modified After Archive' },
+    expected: 'PERMISSION_DENIED',
+  },
+];

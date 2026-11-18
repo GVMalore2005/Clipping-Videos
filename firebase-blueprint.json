@@ -1,0 +1,274 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Creator account preferences and workspace settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated Firebase user UID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Creator display name."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "preferredCaptionStyle": {
+          "type": "string",
+          "enum": ["clean", "bold", "minimal"],
+          "description": "Default vertical caption typography preset."
+        },
+        "preferredAspectRatio": {
+          "type": "string",
+          "enum": ["9:16", "3:4"],
+          "description": "Default mobile vertical framing preset."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "preferredCaptionStyle",
+        "preferredAspectRatio",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClipProject": {
+      "title": "ClipProject",
+      "description": "An analyzed YouTube video project stored in the creator's cloud library.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique project document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "youtubeUrl": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 500,
+          "description": "Normalized YouTube watch URL."
+        },
+        "videoId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "11-character YouTube video identifier."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Source YouTube video title."
+        },
+        "channelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "YouTube channel or creator name."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Source video thumbnail URL."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Total duration of source video in seconds."
+        },
+        "transcriptSource": {
+          "type": "string",
+          "enum": ["youtube_captions", "gemini_grounding", "manual_transcript", "local_audio"],
+          "description": "How the source transcript/context was obtained."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ready", "archived"],
+          "description": "Project lifecycle status."
+        },
+        "clipCount": {
+          "type": "number",
+          "description": "Number of extracted short clips."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "youtubeUrl",
+        "videoId",
+        "title",
+        "channelName",
+        "thumbnailUrl",
+        "durationSeconds",
+        "transcriptSource",
+        "status",
+        "clipCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShortClip": {
+      "title": "ShortClip",
+      "description": "An AI-extracted vertical short segment with upload recommendation and synced captions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique clip document ID."
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent project document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Short clip title."
+        },
+        "hookLine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Opening 3-second hook line."
+        },
+        "uploadRecommendation": {
+          "type": "string",
+          "enum": ["upload_now", "strong_short", "optional_cut"],
+          "description": "Editorial upload guidance."
+        },
+        "uploadReason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Concrete reason explaining why this clip should or should not be uploaded."
+        },
+        "startSeconds": {
+          "type": "number",
+          "description": "Segment start time in seconds."
+        },
+        "endSeconds": {
+          "type": "number",
+          "description": "Segment end time in seconds."
+        },
+        "captions": {
+          "type": "array",
+          "description": "Bounded array of timed caption cue objects (max 120 cues)."
+        },
+        "captionStyle": {
+          "type": "string",
+          "enum": ["clean", "bold", "minimal"],
+          "description": "Vertical caption display style."
+        },
+        "cropMode": {
+          "type": "string",
+          "enum": ["center", "left", "right"],
+          "description": "9:16 horizontal framing anchor."
+        },
+        "isSavedForUpload": {
+          "type": "boolean",
+          "description": "Whether the creator queued this clip for upload."
+        },
+        "isUploaded": {
+          "type": "boolean",
+          "description": "Whether the creator marked this clip as published."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "ownerId",
+        "title",
+        "hookLine",
+        "uploadRecommendation",
+        "uploadReason",
+        "startSeconds",
+        "endSeconds",
+        "captions",
+        "captionStyle",
+        "cropMode",
+        "isSavedForUpload",
+        "isUploaded",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Creator account preferences (strictly owner-readable/writable)."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ClipProject" },
+      "description": "Creator cloud library of analyzed YouTube videos."
+    },
+    "/projects/{projectId}/clips/{clipId}": {
+      "schema": { "$ref": "#/entities/ShortClip" },
+      "description": "Extracted 9:16 short clips belonging to a project."
+    }
+  }
+}

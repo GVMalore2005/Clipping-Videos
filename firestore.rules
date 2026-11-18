@@ -1,0 +1,286 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerId) {
+      return isVerifiedUser() && request.auth.uid == ownerId;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'preferredCaptionStyle',
+          'preferredAspectRatio',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'photoUrl',
+          'preferredCaptionStyle',
+          'preferredAspectRatio',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.preferredCaptionStyle in ['clean', 'bold', 'minimal']
+        && data.preferredAspectRatio in ['9:16', '3:4']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClipProject(data, projectId) {
+      return data.keys().hasAll([
+          'id',
+          'ownerId',
+          'youtubeUrl',
+          'videoId',
+          'title',
+          'channelName',
+          'thumbnailUrl',
+          'durationSeconds',
+          'transcriptSource',
+          'status',
+          'clipCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'youtubeUrl',
+          'videoId',
+          'title',
+          'channelName',
+          'thumbnailUrl',
+          'durationSeconds',
+          'transcriptSource',
+          'status',
+          'clipCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == projectId && isValidId(data.id)
+        && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.youtubeUrl is string && data.youtubeUrl.size() >= 10 && data.youtubeUrl.size() <= 500
+        && data.videoId is string && data.videoId.size() >= 6 && data.videoId.size() <= 32 && data.videoId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.channelName is string && data.channelName.size() >= 1 && data.channelName.size() <= 120
+        && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.transcriptSource in ['youtube_captions', 'gemini_grounding', 'manual_transcript', 'local_audio']
+        && data.status in ['ready', 'archived']
+        && data.clipCount is number && data.clipCount >= 0 && data.clipCount <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaptionItem(item) {
+      return item is map
+        && item.keys().hasAll(['startOffset', 'endOffset', 'text'])
+        && item.keys().hasOnly(['startOffset', 'endOffset', 'text'])
+        && item.startOffset is number && item.startOffset >= 0 && item.startOffset <= 86400
+        && item.endOffset is number && item.endOffset >= item.startOffset && item.endOffset <= 86400
+        && item.text is string && item.text.size() >= 1 && item.text.size() <= 200;
+    }
+
+    function isValidShortClip(data, projectId, clipId) {
+      return data.keys().hasAll([
+          'id',
+          'projectId',
+          'ownerId',
+          'title',
+          'hookLine',
+          'uploadRecommendation',
+          'uploadReason',
+          'startSeconds',
+          'endSeconds',
+          'captions',
+          'captionStyle',
+          'cropMode',
+          'isSavedForUpload',
+          'isUploaded',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'projectId',
+          'ownerId',
+          'title',
+          'hookLine',
+          'uploadRecommendation',
+          'uploadReason',
+          'startSeconds',
+          'endSeconds',
+          'captions',
+          'captionStyle',
+          'cropMode',
+          'isSavedForUpload',
+          'isUploaded',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == clipId && isValidId(data.id)
+        && data.projectId == projectId && isValidId(data.projectId)
+        && data.ownerId == request.auth.uid && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.hookLine is string && data.hookLine.size() >= 1 && data.hookLine.size() <= 240
+        && data.uploadRecommendation in ['upload_now', 'strong_short', 'optional_cut']
+        && data.uploadReason is string && data.uploadReason.size() >= 1 && data.uploadReason.size() <= 600
+        && data.startSeconds is number && data.startSeconds >= 0 && data.startSeconds <= 86400
+        && data.endSeconds is number && data.endSeconds > data.startSeconds && data.endSeconds <= 86400
+        && data.captions is list && data.captions.size() <= 120
+        && (data.captions.size() == 0 || isValidCaptionItem(data.captions[0]))
+        && data.captionStyle in ['clean', 'bold', 'minimal']
+        && data.cropMode in ['center', 'left', 'right']
+        && data.isSavedForUpload is bool
+        && data.isUploaded is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profiles (Strict owner isolation, no list)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(existing().uid)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoUrl',
+          'preferredCaptionStyle',
+          'preferredAspectRatio',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(existing().uid);
+    }
+
+    // 2. Clip Projects
+    match /projects/{projectId} {
+      allow get: if isVerifiedUser() && isValidId(projectId) && isOwner(existing().ownerId);
+      allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidClipProject(incoming(), projectId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(projectId)
+        && isOwner(existing().ownerId)
+        && existing().status != 'archived'
+        && isValidClipProject(incoming(), projectId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().videoId == existing().videoId
+        && incoming().youtubeUrl == existing().youtubeUrl
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update title or clipCount
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'clipCount', 'updatedAt']) ||
+          // Action: Archive project (terminal state)
+          (incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isVerifiedUser() && isValidId(projectId) && isOwner(existing().ownerId);
+
+      // 3. Extracted Short Clips Subcollection (Master Gate via parent project)
+      match /clips/{clipId} {
+        allow get: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && isOwner(existing().ownerId)
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow list: if isVerifiedUser() && existing().ownerId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && isValidShortClip(incoming(), projectId, clipId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && getAfter(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow update: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && isOwner(existing().ownerId)
+          && isValidShortClip(incoming(), projectId, clipId)
+          && incoming().id == existing().id
+          && incoming().projectId == existing().projectId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.status != 'archived'
+          && (
+            // Action: Edit captions, timing, framing, or title
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'hookLine',
+              'startSeconds',
+              'endSeconds',
+              'captions',
+              'captionStyle',
+              'cropMode',
+              'updatedAt'
+            ]) ||
+            // Action: Toggle upload queue / uploaded flags
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isSavedForUpload',
+              'isUploaded',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && isOwner(existing().ownerId)
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}
