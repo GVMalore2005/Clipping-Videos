@@ -1,6 +1,7 @@
 export type CaptionStyle = 'clean' | 'bold' | 'minimal';
 export type CropMode = 'center' | 'left' | 'right';
 export type AspectRatioMode = '9:16' | '3:4';
+export type FrameFitMode = 'fit' | 'fill';
 export type UploadRecommendation = 'upload_now' | 'strong_short' | 'optional_cut';
 export type TranscriptSource = 'youtube_captions' | 'gemini_grounding' | 'manual_transcript' | 'local_audio';
 

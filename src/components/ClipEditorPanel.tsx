@@ -14,10 +14,12 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  AspectRatioMode,
   CaptionCue,
   CaptionStyle,
   CropMode,
   FIELD_LIMITS,
+  FrameFitMode,
   ShortClip,
 } from '../types';
 import {
@@ -32,9 +34,12 @@ import { fetchWithRetry, safeParseJson } from '../lib/http';
 interface ClipEditorPanelProps {
   videoId: string;
   projectDuration: number;
+  aspectRatio: AspectRatioMode;
+  frameFit: FrameFitMode;
   clips: ShortClip[];
   activeClip: ShortClip;
   sourceFileId: string | null;
+  capturedSourceFileId?: string | null;
   sourceFileName: string | null;
   isUploadingSource: boolean;
   sourceUploadLabel?: string | null;
@@ -55,6 +60,7 @@ interface ClipEditorPanelProps {
   onToggleUploaded: (clip: ShortClip) => Promise<void>;
   onUploadSourceFile: (file: File) => Promise<void>;
   onEnsureServerSource?: (videoId: string) => Promise<string | null>;
+  onCaptureLivePreview?: (clip: ShortClip) => Promise<string | null>;
 }
 
 type StudioTab = 'clips' | 'captions' | 'export';
@@ -62,9 +68,12 @@ type StudioTab = 'clips' | 'captions' | 'export';
 export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
   videoId,
   projectDuration,
+  aspectRatio,
+  frameFit,
   clips,
   activeClip,
   sourceFileId,
+  capturedSourceFileId,
   sourceFileName,
   isUploadingSource,
   sourceUploadLabel,
@@ -74,6 +83,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
   onToggleUploaded,
   onUploadSourceFile,
   onEnsureServerSource,
+  onCaptureLivePreview,
 }) => {
   const [tab, setTab] = useState<StudioTab>('clips');
 
@@ -91,7 +101,9 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
   // Export state
   const [burnCaptions, setBurnCaptions] = useState(true);
   const [isRendering, setIsRendering] = useState(false);
+  const [renderStatus, setRenderStatus] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [showCaptureFallbackHelp, setShowCaptureFallbackHelp] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -104,6 +116,8 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
     setCaptions(activeClip.captions);
     setSaveNotice(null);
     setRenderError(null);
+    setRenderStatus(null);
+    setShowCaptureFallbackHelp(false);
   }, [activeClip.id, activeClip.updatedAt]);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -153,59 +167,120 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
     setCaptions((prev) => prev.filter((_, idx) => idx !== index));
   };
 
-  const handleRenderMp4 = async () => {
+  const triggerBlobDownload = async (response: Response) => {
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const slug =
+      activeClip.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '')
+        .slice(0, 42) || 'cutline-short';
+    a.download = `${slug}-${aspectRatio === '3:4' ? '3x4' : '9x16'}.mp4`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRenderMp4 = async (allowReelFallback = false) => {
     setIsRendering(true);
     setRenderError(null);
+    setRenderStatus('Encoding 60fps high-quality MP4...');
+    setShowCaptureFallbackHelp(false);
+
     try {
       let resolvedSourceFileId = sourceFileId;
-      if (onEnsureServerSource) {
+      let isPreTrimmed = false;
+
+      if (capturedSourceFileId) {
+        resolvedSourceFileId = capturedSourceFileId;
+        isPreTrimmed = true;
+      } else if (onEnsureServerSource) {
         resolvedSourceFileId = (await onEnsureServerSource(videoId)) || resolvedSourceFileId;
       }
 
-      const response = await fetchWithRetry(
-        '/api/render-clip',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            videoId,
-            sourceFileId: resolvedSourceFileId,
-            startSeconds: activeClip.startSeconds,
-            endSeconds: activeClip.endSeconds,
-            cropMode: activeClip.cropMode,
-            burnCaptions,
-            captionStyle: activeClip.captionStyle,
-            captions: activeClip.captions,
-            title: activeClip.title,
-          }),
-        },
-        { retries: 1 }
+      const clipDur = Math.max(3, activeClip.endSeconds - activeClip.startSeconds);
+      const requestRender = (
+        srcId: string | null | undefined,
+        preTrimmed: boolean,
+        reelFallback: boolean
+      ) =>
+        fetchWithRetry(
+          '/api/render-clip',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              videoId,
+              sourceFileId: srcId || undefined,
+              startSeconds: preTrimmed ? 0 : activeClip.startSeconds,
+              endSeconds: preTrimmed ? clipDur : activeClip.endSeconds,
+              cropMode: activeClip.cropMode,
+              aspectRatio,
+              frameFit,
+              burnCaptions,
+              captionStyle: activeClip.captionStyle,
+              captions: activeClip.captions,
+              title: activeClip.title,
+              allowReelFallback: reelFallback,
+            }),
+          },
+          { retries: 1 }
+        );
+
+      let response = await requestRender(
+        resolvedSourceFileId,
+        isPreTrimmed,
+        allowReelFallback
       );
 
       if (!response.ok) {
-        const errData = await safeParseJson<{ error?: string }>(response);
+        const errData = await safeParseJson<{ code?: string; error?: string }>(response);
+
+        // If YouTube blocked server download, capture the exact moving preview player automatically
+        if (
+          errData.code === 'NEEDS_LIVE_CAPTURE' &&
+          !allowReelFallback &&
+          onCaptureLivePreview
+        ) {
+          setRenderStatus('Capturing live preview video...');
+          try {
+            const capturedId = await onCaptureLivePreview(activeClip);
+            if (capturedId) {
+              setRenderStatus('Encoding captured preview at 60fps...');
+              response = await requestRender(capturedId, true, false);
+              if (!response.ok) {
+                const retryErr = await safeParseJson<{ error?: string }>(response);
+                throw new Error(retryErr.error || 'Could not encode captured video.');
+              }
+              await triggerBlobDownload(response);
+              return;
+            }
+          } catch (capErr) {
+            const capMsg = capErr instanceof Error ? capErr.message : String(capErr);
+            if (capMsg === 'IFRAME_CAPTURE_BLOCKED' || capMsg === 'CAPTURE_UNSUPPORTED') {
+              setShowCaptureFallbackHelp(true);
+              setRenderError(
+                'This embedded preview frame blocks tab capture. Open in a new tab to capture live playback directly, attach your video file, or render a keyframe reel.'
+              );
+              return;
+            }
+            throw new Error(capMsg);
+          }
+        }
+
         throw new Error(errData.error || 'Could not render MP4 for this video.');
       }
 
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      const slug =
-        activeClip.title
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/(^-|-$)/g, '')
-          .slice(0, 42) || 'cutline-short';
-      a.download = `${slug}-9x16.mp4`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      await triggerBlobDownload(response);
     } catch (err) {
       setRenderError(err instanceof Error ? err.message : 'MP4 render failed.');
     } finally {
       setIsRendering(false);
+      setRenderStatus(null);
     }
   };
 
@@ -375,42 +450,75 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
           })}
 
           {/* Download Clip Bar Below Clip List */}
-          <div className="p-4 bg-[#FAFAFA] flex items-center justify-between gap-4 flex-wrap">
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-xs font-medium text-[#111318] truncate">
-                Selected: {activeClip.title}
-              </p>
-              <p className="text-xs text-[#6B7280]">
-                {renderError
-                  ? renderError
-                  : '1080×1920 vertical MP4 with synced captions and no watermark'}
-              </p>
+          <div className="p-4 bg-[#FAFAFA] space-y-3">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-medium text-[#111318] truncate">
+                  Selected: {activeClip.title}
+                </p>
+                <p className="text-xs text-[#6B7280]">
+                  {isRendering && renderStatus
+                    ? renderStatus
+                    : renderError
+                    ? renderError
+                    : `${aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} 60fps ${
+                        frameFit === 'fit' ? 'clear fit' : 'full-bleed crop'
+                      } MP4 with synced captions`}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadTextFile(
+                      `${activeClip.title.slice(0, 32).replace(/[^a-z0-9]+/gi, '-')}.srt`,
+                      generateSrt(activeClip.captions),
+                      'text/plain'
+                    )
+                  }
+                  className="px-3 py-2 text-xs font-medium bg-white border border-[#E5E7EB] text-[#111318] rounded-lg hover:bg-[#F9FAFB] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[#6B7280]" />
+                  <span>.SRT</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRendering}
+                  onClick={() => handleRenderMp4(false)}
+                  className="px-4 py-2 text-xs font-medium bg-[#E11D48] text-white rounded-lg hover:bg-[#BE123C] disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isRendering ? 'Processing...' : 'Download Clip'}</span>
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  downloadTextFile(
-                    `${activeClip.title.slice(0, 32).replace(/[^a-z0-9]+/gi, '-')}.srt`,
-                    generateSrt(activeClip.captions),
-                    'text/plain'
-                  )
-                }
-                className="px-3 py-2 text-xs font-medium bg-white border border-[#E5E7EB] text-[#111318] rounded-lg hover:bg-[#F9FAFB] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-              >
-                <FileText className="w-3.5 h-3.5 text-[#6B7280]" />
-                <span>.SRT</span>
-              </button>
-              <button
-                type="button"
-                disabled={isRendering}
-                onClick={handleRenderMp4}
-                className="px-4 py-2 text-xs font-medium bg-[#E11D48] text-white rounded-lg hover:bg-[#BE123C] disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>{isRendering ? 'Rendering Clip...' : 'Download Clip'}</span>
-              </button>
-            </div>
+
+            {showCaptureFallbackHelp && (
+              <div className="p-3 bg-white border border-[#E5E7EB] rounded-lg flex items-center gap-2 flex-wrap">
+                <a
+                  href={typeof window !== 'undefined' ? window.location.href : '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 text-xs font-medium bg-[#111318] text-white rounded-lg hover:bg-[#272A34] whitespace-nowrap"
+                >
+                  Open Standalone Tab to Capture
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setTab('export')}
+                  className="px-3 py-1.5 text-xs font-medium border border-[#E5E7EB] bg-white text-[#111318] rounded-lg hover:bg-[#F9FAFB] whitespace-nowrap"
+                >
+                  Attach Video File
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRenderMp4(true)}
+                  className="px-3 py-1.5 text-xs font-medium text-[#6B7280] hover:text-[#111318] whitespace-nowrap"
+                >
+                  Render Keyframe Reel Instead
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -605,21 +713,24 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h4 className="font-display text-sm font-semibold text-[#111318]">
-                  Render Watermark-Free 9:16 MP4
+                  Render Watermark-Free {aspectRatio} MP4
                 </h4>
                 <p className="text-xs text-[#6B7280] mt-0.5">
-                  Outputs clean 1080×1920 vertical video ({formatClock(activeClip.startSeconds)}–
+                  Outputs smooth 60fps {aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} (
+                  {frameFit === 'fit' ? 'Clear Fit' : 'Fill Crop'}) MP4 ({formatClock(activeClip.startSeconds)}–
                   {formatClock(activeClip.endSeconds)}) with zero logo or watermark overlay.
                 </p>
               </div>
               <button
                 type="button"
                 disabled={isRendering}
-                onClick={handleRenderMp4}
+                onClick={() => handleRenderMp4(false)}
                 className="px-4 py-2 text-xs font-medium bg-[#E11D48] text-white rounded-lg hover:bg-[#BE123C] disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{isRendering ? 'Rendering MP4...' : 'Download 9:16 MP4'}</span>
+                <span>
+                  {isRendering ? renderStatus || 'Processing...' : `Download ${aspectRatio} MP4`}
+                </span>
               </button>
             </div>
 
@@ -636,6 +747,25 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
             {renderError && (
               <div className="p-3 bg-white border border-[#E5E7EB] rounded-lg text-xs text-[#374151] space-y-2">
                 <p className="text-[#DC2626] font-medium">{renderError}</p>
+                {showCaptureFallbackHelp && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <a
+                      href={typeof window !== 'undefined' ? window.location.href : '#'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 text-xs font-medium bg-[#111318] text-white rounded-lg hover:bg-[#272A34] whitespace-nowrap"
+                    >
+                      Open Standalone Tab to Capture
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleRenderMp4(true)}
+                      className="px-3 py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#6B7280] hover:text-[#111318] rounded-lg whitespace-nowrap"
+                    >
+                      Render Keyframe Reel Instead
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

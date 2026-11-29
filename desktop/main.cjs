@@ -1,4 +1,4 @@
-const { app, BrowserWindow, shell, dialog } = require('electron');
+const { app, BrowserWindow, shell, dialog, session, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -50,6 +50,17 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+    desktopCapturer
+      .getSources({ types: ['window', 'screen'] })
+      .then((sources) => {
+        const cutlineSource =
+          sources.find((s) => s.name.includes('Cutline')) || sources[0];
+        callback({ video: cutlineSource, audio: 'loopback' });
+      })
+      .catch(() => callback({}));
+  });
+
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();

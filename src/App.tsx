@@ -33,10 +33,11 @@ import {
   CaptionStyle,
   ClipProject,
   CropMode,
+  FrameFitMode,
   ShortClip,
 } from './types';
 import { formatClock } from './lib/formatters';
-import { VerticalPlayer } from './components/VerticalPlayer';
+import { VerticalPlayer, VerticalPlayerHandle } from './components/VerticalPlayer';
 import { ClipEditorPanel } from './components/ClipEditorPanel';
 import { CloudLibraryView } from './components/CloudLibraryView';
 import { DesktopAppView } from './components/DesktopAppView';
@@ -101,13 +102,18 @@ export default function App() {
   const [clips, setClips] = useState<ShortClip[]>([]);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('9:16');
+  const [frameFit, setFrameFit] = useState<FrameFitMode>('fit');
 
   // Map videoId -> local ObjectURL & server sourceFileId for instant playback/MP4 render
   const [localSourcesByVideoId, setLocalSourcesByVideoId] = useState<
     Record<string, LocalSourceRef>
   >({});
+  const [capturedSourcesByClipId, setCapturedSourcesByClipId] = useState<
+    Record<string, string>
+  >({});
   const [isUploadingSource, setIsUploadingSource] = useState(false);
   const [sourceUploadLabel, setSourceUploadLabel] = useState<string | null>(null);
+  const playerRef = useRef<VerticalPlayerHandle | null>(null);
 
   // Track unsaved local extraction if user signs in afterward
   const [pendingLocalAnalysis, setPendingLocalAnalysis] =
@@ -532,6 +538,42 @@ export default function App() {
     }
   };
 
+  const handleCaptureLivePreview = async (clip: ShortClip): Promise<string | null> => {
+    if (!playerRef.current) return null;
+    const existingId = capturedSourcesByClipId[clip.id];
+    if (existingId) {
+      const checkRes = await fetchWithRetry(`/api/source-exists/${existingId}`).catch(
+        () => null
+      );
+      if (checkRes && checkRes.ok) {
+        const status = await safeParseJson<{ exists: boolean }>(checkRes).catch(() => ({
+          exists: false,
+        }));
+        if (status.exists) return existingId;
+      }
+    }
+
+    const recordedFile = await playerRef.current.capturePreviewSegment((label) => {
+      setSourceUploadLabel(label);
+    });
+
+    setIsUploadingSource(true);
+    setSourceUploadLabel('Uploading captured clip for 60fps MP4 encoding...');
+    try {
+      const uploaded = await uploadSourceInChunks(recordedFile, (prog) => {
+        setSourceUploadLabel(prog.label);
+      });
+      setCapturedSourcesByClipId((prev) => ({
+        ...prev,
+        [clip.id]: uploaded.sourceFileId,
+      }));
+      return uploaded.sourceFileId;
+    } finally {
+      setIsUploadingSource(false);
+      setSourceUploadLabel(null);
+    }
+  };
+
   const handleUploadSourceFile = async (file: File) => {
     if (!activeProject) return;
     setIsUploadingSource(true);
@@ -595,6 +637,11 @@ export default function App() {
       );
     }
 
+    const capturedClipSource = capturedSourcesByClipId[topClip.id];
+    const effectiveSourceId = capturedClipSource || resolvedSourceFileId;
+    const isPreTrimmed = Boolean(capturedClipSource);
+    const clipDur = Math.max(3, topClip.endSeconds - topClip.startSeconds);
+
     const res = await fetchWithRetry(
       '/api/render-clip',
       {
@@ -602,10 +649,12 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           videoId: project.videoId,
-          sourceFileId: resolvedSourceFileId || undefined,
-          startSeconds: topClip.startSeconds,
-          endSeconds: topClip.endSeconds,
+          sourceFileId: effectiveSourceId || undefined,
+          startSeconds: isPreTrimmed ? 0 : topClip.startSeconds,
+          endSeconds: isPreTrimmed ? clipDur : topClip.endSeconds,
           cropMode: topClip.cropMode,
+          aspectRatio,
+          frameFit,
           burnCaptions: true,
           captionStyle: topClip.captionStyle,
           captions: topClip.captions,
@@ -616,7 +665,15 @@ export default function App() {
     );
 
     if (!res.ok) {
-      const errData = await safeParseJson<{ error?: string }>(res);
+      const errData = await safeParseJson<{ code?: string; error?: string }>(res);
+      if (errData.code === 'NEEDS_LIVE_CAPTURE') {
+        setActiveProject(project);
+        setSelectedClipId(topClip.id);
+        setView('extractor');
+        throw new Error(
+          'Opened this clip in the preview studio—click Download Clip there to capture live video playback.'
+        );
+      }
       throw new Error(errData.error || 'Could not render clip MP4.');
     }
 
@@ -630,7 +687,7 @@ export default function App() {
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/(^-|-$)/g, '')
         .slice(0, 42) || 'cutline-short';
-    a.download = `${slug}-9x16.mp4`;
+    a.download = `${slug}-${aspectRatio === '3:4' ? '3x4' : '9x16'}.mp4`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1101,19 +1158,25 @@ export default function App() {
                 {/* 2-Column Studio Grid: 9:16 Mobile Player + Clip Inspector */}
                 <div className="grid grid-cols-1 lg:grid-cols-[360px_1fr] gap-8 items-start">
                   <VerticalPlayer
+                    ref={playerRef}
                     videoId={activeProject.videoId}
                     clip={activeClip}
                     localVideoUrl={activeLocalSource?.localVideoUrl || null}
                     aspectRatio={aspectRatio}
                     onAspectRatioChange={setAspectRatio}
+                    frameFit={frameFit}
+                    onFrameFitChange={setFrameFit}
                   />
 
                   <ClipEditorPanel
                     videoId={activeProject.videoId}
                     projectDuration={activeProject.durationSeconds}
+                    aspectRatio={aspectRatio}
+                    frameFit={frameFit}
                     clips={clips}
                     activeClip={activeClip}
                     sourceFileId={activeLocalSource?.sourceFileId || null}
+                    capturedSourceFileId={capturedSourcesByClipId[activeClip.id] || null}
                     sourceFileName={activeLocalSource?.originalName || null}
                     isUploadingSource={isUploadingSource}
                     sourceUploadLabel={sourceUploadLabel}
@@ -1123,6 +1186,7 @@ export default function App() {
                     onToggleUploaded={handleToggleUploaded}
                     onUploadSourceFile={handleUploadSourceFile}
                     onEnsureServerSource={ensureServerSource}
+                    onCaptureLivePreview={handleCaptureLivePreview}
                   />
                 </div>
               </section>

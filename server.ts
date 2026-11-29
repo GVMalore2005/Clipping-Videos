@@ -8,11 +8,14 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import multer from 'multer';
 import JSZip from 'jszip';
-import { Ytdl } from '@distube/ytdl-core';
+import { Client, Ytdl } from '@distube/ytdl-core';
 import { YoutubeTranscript } from 'youtube-transcript';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
-const ytdlClient = new Ytdl({ timeoutMs: 12000 });
+const ytdlClient = new Ytdl({
+  timeoutMs: 12000,
+  clients: [Client.VisionOS, Client.Tv, Client.WebEmbedded, Client.Mweb],
+});
 
 dotenv.config();
 
@@ -1092,19 +1095,21 @@ function formatAssTime(sec: number): string {
 
 function buildAssSubtitles(
   captions: Array<{ startOffset: number; endOffset: number; text: string }>,
-  style: 'clean' | 'bold' | 'minimal'
+  style: 'clean' | 'bold' | 'minimal',
+  playResX = 1080,
+  playResY = 1920
 ): string {
-  const fontSize = style === 'bold' ? 68 : style === 'minimal' ? 48 : 56;
+  const fontSize = style === 'bold' ? 64 : style === 'minimal' ? 46 : 54;
   const boldFlag = style === 'minimal' ? 0 : -1;
   const backColour = style === 'clean' ? '&H80000000' : '&H00000000';
   const borderStyle = style === 'clean' ? 3 : 1;
   const outline = style === 'bold' ? 5 : style === 'clean' ? 8 : 2;
-  const marginV = 280;
+  const marginV = Math.round(playResY * 0.145);
 
   const header = `[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: ${playResX}
+PlayResY: ${playResY}
 WrapStyle: 2
 ScaledBorderAndShadow: yes
 
@@ -1143,7 +1148,499 @@ function runFfmpeg(args: string[]): Promise<void> {
   });
 }
 
-// Render watermark-free 1080x1920 9:16 vertical MP4 clip
+function hasAudioStream(filePath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    let out = '';
+    proc.stdout.on('data', (d) => {
+      out += d.toString();
+    });
+    proc.on('close', () => resolve(out.trim().length > 0));
+    proc.on('error', () => resolve(false));
+  });
+}
+
+async function tryDownloadViaYtdl(videoId: string, destPath: string): Promise<boolean> {
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('ytdl download timed out'));
+      }, 14000);
+      const stream = ytdlClient.download(videoId, {
+        quality: 'highest',
+        filter: { hasAudio: true, hasVideo: true },
+      });
+      const writeStream = fs.createWriteStream(destPath);
+      stream.on('error', (e: unknown) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      writeStream.on('error', (e: unknown) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      writeStream.on('finish', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      stream.pipe(writeStream);
+    });
+    return fs.existsSync(destPath) && fs.statSync(destPath).size > 16 * 1024;
+  } catch {
+    fs.rmSync(destPath, { force: true });
+    return false;
+  }
+}
+
+async function tryDownloadViaInnerTube(
+  videoId: string,
+  destPath: string,
+  startSeconds = 0,
+  durationSeconds = 30
+): Promise<{ ok: boolean; alreadyTrimmed: boolean; trimOffset: number }> {
+  try {
+    const embedRes = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    const embedHtml = embedRes.ok ? await embedRes.text() : '';
+    const apiKey = embedHtml.match(/"INNERTUBE_API_KEY":"([^"]+)"/)?.[1];
+    const visitorData = embedHtml.match(/"VISITOR_DATA":"([^"]+)"/)?.[1];
+
+    const clientConfigs = [
+      {
+        userAgent: 'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L)',
+        context: {
+          client: {
+            clientName: 'ANDROID_VR',
+            clientVersion: '1.62.27',
+            deviceMake: 'Oculus',
+            deviceModel: 'Quest 3',
+            osName: 'Android',
+            osVersion: '12L',
+            androidSdkVersion: 32,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      },
+      {
+        userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        context: {
+          client: {
+            clientName: 'IOS',
+            clientVersion: '20.10.4',
+            deviceMake: 'Apple',
+            deviceModel: 'iPhone16,2',
+            osName: 'iPhone',
+            osVersion: '18.3.2.22D82',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      },
+      {
+        userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+        context: {
+          client: {
+            clientName: 'ANDROID',
+            clientVersion: '20.10.38',
+            androidSdkVersion: 34,
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+      },
+    ];
+
+    const endpoint = apiKey
+      ? `https://www.youtube.com/youtubei/v1/player?key=${apiKey}&prettyPrint=false`
+      : 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+
+    for (const cfg of clientConfigs) {
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'User-Agent': cfg.userAgent,
+          Origin: 'https://www.youtube.com',
+        };
+        if (visitorData) {
+          headers['X-Goog-Visitor-Id'] = visitorData;
+        }
+        const playerRes = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            videoId,
+            context: cfg.context,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!playerRes.ok) continue;
+
+        const payload = (await playerRes.json()) as {
+          streamingData?: {
+            hlsManifestUrl?: string;
+            formats?: Array<{ url?: string; mimeType?: string; height?: number }>;
+            adaptiveFormats?: Array<{
+              url?: string;
+              mimeType?: string;
+              height?: number;
+              audioQuality?: string;
+              bitrate?: number;
+            }>;
+          };
+        };
+
+        // Prefer HD adaptive video + audio range-streamed via FFmpeg for instant 720p/1080p HD clips
+        const adaptiveVideo = (payload.streamingData?.adaptiveFormats || [])
+          .filter(
+            (f) =>
+              f.url &&
+              f.mimeType?.includes('video/mp4') &&
+              (f.height || 0) <= 1080
+          )
+          .sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+
+        const adaptiveAudio = (payload.streamingData?.adaptiveFormats || [])
+          .filter((f) => f.url && f.mimeType?.includes('audio/mp4'))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+
+        const trimPadStart = Math.max(0, startSeconds - 3);
+        const trimPadDur = durationSeconds + (startSeconds - trimPadStart) + 1;
+
+        if (adaptiveVideo?.url && adaptiveAudio?.url) {
+          try {
+            const [vHead, aHead] = await Promise.all([
+              fetch(adaptiveVideo.url, {
+                method: 'HEAD',
+                headers: { 'User-Agent': cfg.userAgent },
+                signal: AbortSignal.timeout(4000),
+              }),
+              fetch(adaptiveAudio.url, {
+                method: 'HEAD',
+                headers: { 'User-Agent': cfg.userAgent },
+                signal: AbortSignal.timeout(4000),
+              }),
+            ]);
+            if (vHead.ok && aHead.ok) {
+              await runFfmpeg([
+                '-y',
+                '-user_agent',
+                cfg.userAgent,
+                '-ss',
+                String(trimPadStart),
+                '-i',
+                adaptiveVideo.url,
+                '-user_agent',
+                cfg.userAgent,
+                '-ss',
+                String(trimPadStart),
+                '-i',
+                adaptiveAudio.url,
+                '-t',
+                String(trimPadDur),
+                '-c',
+                'copy',
+                destPath,
+              ]);
+              if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
+                return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
+              }
+            }
+          } catch {
+            fs.rmSync(destPath, { force: true });
+          }
+        }
+
+        const mp4Formats = (payload.streamingData?.formats || [])
+          .filter((f) => f.url && (!f.mimeType || f.mimeType.includes('mp4')))
+          .sort((a, b) => (b.height || 0) - (a.height || 0));
+
+        const chosenUrl = mp4Formats[0]?.url;
+        if (chosenUrl) {
+          try {
+            await runFfmpeg([
+              '-y',
+              '-user_agent',
+              cfg.userAgent,
+              '-ss',
+              String(trimPadStart),
+              '-i',
+              chosenUrl,
+              '-t',
+              String(trimPadDur),
+              '-c',
+              'copy',
+              destPath,
+            ]);
+            if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
+              return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
+            }
+          } catch {
+            fs.rmSync(destPath, { force: true });
+          }
+        }
+
+        // Try direct HLS segment trim via FFmpeg when iOS client provides HLS manifest
+        if (payload.streamingData?.hlsManifestUrl) {
+          try {
+            await runFfmpeg([
+              '-y',
+              '-user_agent',
+              cfg.userAgent,
+              '-ss',
+              String(trimPadStart),
+              '-i',
+              payload.streamingData.hlsManifestUrl,
+              '-t',
+              String(trimPadDur),
+              '-c',
+              'copy',
+              destPath,
+            ]);
+            if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
+              return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
+            }
+          } catch {
+            fs.rmSync(destPath, { force: true });
+          }
+        }
+      } catch {
+        // Try next InnerTube client profile
+      }
+    }
+  } catch {
+    // Fall through
+  }
+  fs.rmSync(destPath, { force: true });
+  return { ok: false, alreadyTrimmed: false, trimOffset: 0 };
+}
+
+function readJpegDimensions(buf: Buffer): { width: number; height: number } {
+  let i = 2;
+  while (i + 9 < buf.length) {
+    if (buf[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = buf[i + 1];
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      const height = buf.readUInt16BE(i + 5);
+      const width = buf.readUInt16BE(i + 7);
+      return { width, height };
+    }
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x00) {
+      i += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(i + 2);
+    if (segLen < 2) break;
+    i += 2 + segLen;
+  }
+  return { width: 0, height: 0 };
+}
+
+async function fetchYoutubeKeyframes(videoId: string, tempFiles: string[]): Promise<string[]> {
+  const candidates = [
+    'maxresdefault.jpg',
+    'hq720.jpg',
+    'maxres1.jpg',
+    'maxres2.jpg',
+    'maxres3.jpg',
+    'sddefault.jpg',
+    'sd1.jpg',
+    'sd2.jpg',
+    'sd3.jpg',
+    'hq1.jpg',
+    'hq2.jpg',
+    'hq3.jpg',
+    'hqdefault.jpg',
+  ];
+  const results = await Promise.allSettled(
+    candidates.map(async (name, order) => {
+      const res = await fetch(`https://i.ytimg.com/vi/${videoId}/${name}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return null;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 3000) return null;
+      const dims = readJpegDimensions(buf);
+      // Skip YouTube's tiny 120x90 gray placeholder thumbnails
+      if (dims.width > 0 && dims.width < 320) return null;
+      return { name, order, buf, width: dims.width || 480 };
+    })
+  );
+
+  type KeyframeCandidate = { name: string; order: number; buf: Buffer; width: number };
+  const valid: KeyframeCandidate[] = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled' && r.value) {
+      valid.push(r.value);
+    }
+  }
+  // Prefer crisp HD/SD frames first, preserving still order within tier
+  valid.sort((a, b) => b.width - a.width || a.order - b.order);
+
+  const savedPaths: string[] = [];
+  const seenSizes = new Set<number>();
+
+  for (const item of valid) {
+    if (seenSizes.has(item.buf.length)) continue;
+    seenSizes.add(item.buf.length);
+    const framePath = path.join(
+      UPLOAD_DIR,
+      `ytframe-${videoId}-${savedPaths.length}-${Date.now()}.jpg`
+    );
+    fs.writeFileSync(framePath, item.buf);
+    tempFiles.push(framePath);
+    savedPaths.push(framePath);
+    if (savedPaths.length >= 4) break;
+  }
+
+  return savedPaths;
+}
+
+async function renderVerticalClipFromKeyframes(
+  framePaths: string[],
+  outPath: string,
+  duration: number,
+  targetW: number,
+  targetH: number,
+  cropMode: 'center' | 'left' | 'right',
+  frameFit: 'fit' | 'fill',
+  assPath: string | null
+): Promise<void> {
+  const args: string[] = ['-y'];
+  const frameCount = Math.max(1, framePaths.length);
+  const fps = 60;
+  const xfadeDur = frameCount > 1 ? 0.6 : 0;
+  const segDur =
+    frameCount > 1
+      ? Number(((duration + (frameCount - 1) * xfadeDur) / frameCount).toFixed(3))
+      : duration;
+  const segFrames = Math.max(fps, Math.round(segDur * fps));
+
+  for (const framePath of framePaths) {
+    args.push('-i', framePath);
+  }
+  args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+
+  // Strip baked-in 4:3 letterbox bars automatically (e.g. 640x480 or 480x360 YouTube stills -> pure 16:9)
+  const stripBarsFilter =
+    "crop=w=iw:h='if(lt(iw/ih,1.5),trunc(iw*9/16/2)*2,ih)':x=0:y='if(lt(iw/ih,1.5),(ih-trunc(iw*9/16/2)*2)/2,0)'";
+
+  const filterParts: string[] = [];
+  const fgHeight = Math.round((targetW * 9) / 16 / 2) * 2; // 608px crisp 16:9 strip on 1080w
+
+  for (let idx = 0; idx < frameCount; idx++) {
+    if (frameFit === 'fit') {
+      const anchorZoomX =
+        cropMode === 'left'
+          ? '0'
+          : cropMode === 'right'
+          ? 'iw-(iw/zoom)'
+          : 'iw/2-(iw/zoom/2)';
+      filterParts.push(
+        `[${idx}:v]${stripBarsFilter},split[rawbg${idx}][rawfg${idx}]`
+      );
+      filterParts.push(
+        `[rawbg${idx}]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:(iw-${targetW})/2:(ih-${targetH})/2,gblur=sigma=28,eq=brightness=-0.16,setsar=1,loop=loop=-1:size=1:start=0,fps=${fps}[bg${idx}]`
+      );
+      filterParts.push(
+        `[rawfg${idx}]scale=${targetW * 2}:-2:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=5:5:0.45:5:5:0.0,zoompan=z='min(zoom+0.00014,1.05)':x='${anchorZoomX}':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${fgHeight}:fps=${fps},setsar=1[fg${idx}]`
+      );
+      filterParts.push(
+        `[bg${idx}][fg${idx}]overlay=(W-w)/2:(H-h)/2:shortest=1,settb=AVTB,format=yuv420p,setsar=1[v${idx}]`
+      );
+    } else {
+      const superW = targetW * 2;
+      const superH = targetH * 2;
+      const cropSuperX =
+        cropMode === 'left'
+          ? '0'
+          : cropMode === 'right'
+          ? `iw-${superW}`
+          : `(iw-${superW})/2`;
+      filterParts.push(
+        `[${idx}:v]${stripBarsFilter},scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${superW}:${superH}:${cropSuperX}:(ih-${superH})/2,unsharp=5:5:0.45:5:5:0.0,zoompan=z='min(zoom+0.00014,1.05)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${targetH}:fps=${fps},settb=AVTB,format=yuv420p,setsar=1[v${idx}]`
+      );
+    }
+  }
+
+  let currentLabel = '[v0]';
+  if (frameCount > 1) {
+    for (let i = 1; i < frameCount; i++) {
+      const offset = Number((i * (segDur - xfadeDur)).toFixed(3));
+      const nextLabel = i === frameCount - 1 ? '[vmix]' : `[vx${i}]`;
+      filterParts.push(
+        `${currentLabel}[v${i}]xfade=transition=fade:duration=${xfadeDur}:offset=${offset}${nextLabel}`
+      );
+      currentLabel = nextLabel;
+    }
+  }
+
+  if (assPath) {
+    const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+    filterParts.push(`${currentLabel}ass='${escapedAss}'[vout]`);
+  } else {
+    filterParts.push(`${currentLabel}copy[vout]`);
+  }
+
+  const filterComplex = filterParts.join(';');
+  args.push(
+    '-filter_complex',
+    filterComplex,
+    '-map',
+    '[vout]',
+    '-map',
+    `${frameCount}:a`,
+    '-t',
+    String(duration),
+    '-r',
+    String(fps),
+    '-vsync',
+    'cfr',
+    '-g',
+    '60',
+    '-bf',
+    '2',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'medium',
+    '-profile:v',
+    'high',
+    '-level',
+    '4.2',
+    '-pix_fmt',
+    'yuv420p',
+    '-crf',
+    '15',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-ar',
+    '48000',
+    '-movflags',
+    '+faststart',
+    outPath
+  );
+
+  await runFfmpeg(args);
+}
+
+// Render watermark-free vertical MP4 clip (supports local source, live-captured preview, direct YouTube stream, or opt-in reel fallback)
 app.post('/api/render-clip', async (req, res) => {
   const tempFiles: string[] = [];
   try {
@@ -1153,26 +1650,35 @@ app.post('/api/render-clip', async (req, res) => {
       startSeconds,
       endSeconds,
       cropMode = 'center',
+      aspectRatio = '9:16',
+      frameFit = 'fit',
       burnCaptions = true,
       captionStyle = 'clean',
       captions = [],
       title = 'cutline-short',
+      allowReelFallback = false,
     } = req.body as {
       videoId?: string;
       sourceFileId?: string;
       startSeconds: number;
       endSeconds: number;
       cropMode?: 'center' | 'left' | 'right';
+      aspectRatio?: '9:16' | '3:4';
+      frameFit?: 'fit' | 'fill';
       burnCaptions?: boolean;
       captionStyle?: 'clean' | 'bold' | 'minimal';
       captions?: Array<{ startOffset: number; endOffset: number; text: string }>;
       title?: string;
+      allowReelFallback?: boolean;
     };
 
     const start = Math.max(0, Number(startSeconds) || 0);
     const duration = Math.max(3, Math.min(60, (Number(endSeconds) || start + 25) - start));
+    const targetW = 1080;
+    const targetH = aspectRatio === '3:4' ? 1440 : 1920;
 
     let inputPath = '';
+    let effectiveStart = start;
 
     if (sourceFileId && /^[a-zA-Z0-9_-]+$/.test(sourceFileId)) {
       const candidate = path.join(UPLOAD_DIR, sourceFileId);
@@ -1183,87 +1689,188 @@ app.post('/api/render-clip', async (req, res) => {
       }
     }
 
-    if (!inputPath && videoId && /^[a-zA-Z0-9_-]{6,32}$/.test(videoId)) {
+    if (!inputPath && videoId && /^[a-zA-Z0-9_-]{6,32}$/.test(videoId) && !videoId.startsWith('local_')) {
       const dlPath = path.join(UPLOAD_DIR, `yt-${videoId}-${Date.now()}.mp4`);
       tempFiles.push(dlPath);
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(() => {
-            reject(new Error('YouTube stream download timed out.'));
-          }, 22000);
-          const stream = ytdlClient.download(videoId, {
-            quality: 'highest',
-            filter: { hasAudio: true, hasVideo: true },
-          });
-          const writeStream = fs.createWriteStream(dlPath);
-          stream.on('error', (e: unknown) => {
-            clearTimeout(timer);
-            reject(e);
-          });
-          writeStream.on('error', (e: unknown) => {
-            clearTimeout(timer);
-            reject(e);
-          });
-          writeStream.on('finish', () => {
-            clearTimeout(timer);
-            resolve();
-          });
-          stream.pipe(writeStream);
-        });
+      const ytdlOk = await tryDownloadViaYtdl(videoId, dlPath);
+      if (ytdlOk) {
         inputPath = dlPath;
-      } catch (ytErr) {
-        return res.status(422).json({
-          code: 'STREAM_UNAVAILABLE',
-          error:
-            'YouTube restricted direct cloud stream download for this video. Drop your local MP4/WebM source file below to render a 1080×1920 watermark-free MP4, or export the synced .SRT/.VTT captions and FFmpeg command.',
-          detail: ytErr instanceof Error ? ytErr.message : String(ytErr),
-        });
+      } else {
+        const innerRes = await tryDownloadViaInnerTube(videoId, dlPath, start, duration);
+        if (innerRes.ok) {
+          inputPath = dlPath;
+          if (innerRes.alreadyTrimmed) {
+            effectiveStart = Math.max(0, start - innerRes.trimOffset);
+          }
+        }
       }
     }
 
-    if (!inputPath) {
-      return res.status(400).json({ error: 'No valid YouTube ID or source video file provided.' });
+    if (!inputPath && !allowReelFallback) {
+      for (const f of tempFiles) {
+        fs.rmSync(f, { force: true });
+      }
+      return res.status(422).json({
+        code: 'NEEDS_LIVE_CAPTURE',
+        error:
+          'YouTube blocked direct server download for this video. Capture the live preview video or attach your source file so the downloaded MP4 matches playback.',
+      });
     }
 
     const outPath = path.join(UPLOAD_DIR, `short-${Date.now()}.mp4`);
     tempFiles.push(outPath);
 
-    const cropX =
-      cropMode === 'left' ? '0' : cropMode === 'right' ? 'iw-1080' : '(iw-1080)/2';
-    let vf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:${cropX}:0,setsar=1`;
-
+    let assPath: string | null = null;
     if (burnCaptions && Array.isArray(captions) && captions.length > 0) {
-      const assPath = path.join(UPLOAD_DIR, `caps-${Date.now()}.ass`);
+      assPath = path.join(UPLOAD_DIR, `caps-${Date.now()}.ass`);
       tempFiles.push(assPath);
-      fs.writeFileSync(assPath, buildAssSubtitles(captions, captionStyle), 'utf8');
-      const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-      vf += `,ass='${escapedAss}'`;
+      fs.writeFileSync(
+        assPath,
+        buildAssSubtitles(captions, captionStyle, targetW, targetH),
+        'utf8'
+      );
     }
 
-    await runFfmpeg([
-      '-y',
-      '-ss',
-      String(start),
-      '-i',
-      inputPath,
-      '-t',
-      String(duration),
-      '-vf',
-      vf,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '22',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-movflags',
-      '+faststart',
-      outPath,
-    ]);
+    let renderMode = 'stream';
+
+    if (inputPath) {
+      const inputHasAudio = await hasAudioStream(inputPath);
+      const cropX =
+        cropMode === 'left'
+          ? '0'
+          : cropMode === 'right'
+          ? `iw-${targetW}`
+          : `(iw-${targetW})/2`;
+
+      let vf =
+        frameFit === 'fit'
+          ? `fps=60,split[bg][fg];[bg]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:(iw-${targetW})/2:(ih-${targetH})/2,gblur=sigma=28,eq=brightness=-0.16,setsar=1[bgv];[fg]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=3:3:0.35:3:3:0.0,setsar=1[fgv];[bgv][fgv]overlay=(W-w)/2:(H-h)/2,setsar=1`
+          : `fps=60,scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:${cropX}:(ih-${targetH})/2,unsharp=3:3:0.35:3:3:0.0,setsar=1`;
+
+      if (assPath) {
+        const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+        vf += `,ass='${escapedAss}'`;
+      }
+
+      // Coarse + accurate seek prevents broken/frozen P-frames at trim start
+      const coarseSeek = effectiveStart > 3 ? effectiveStart - 3 : 0;
+      const fineSeek = effectiveStart - coarseSeek;
+      const ffmpegArgs: string[] = ['-y'];
+      if (coarseSeek > 0) {
+        ffmpegArgs.push('-ss', String(coarseSeek), '-i', inputPath, '-ss', String(fineSeek));
+      } else {
+        ffmpegArgs.push('-i', inputPath, '-ss', String(fineSeek));
+      }
+      if (!inputHasAudio) {
+        ffmpegArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+      }
+
+      ffmpegArgs.push(
+        '-t',
+        String(duration),
+        '-vf',
+        vf,
+        '-map',
+        '0:v:0',
+        '-map',
+        inputHasAudio ? '0:a:0' : '1:a:0',
+        '-r',
+        '60',
+        '-vsync',
+        'cfr',
+        '-g',
+        '60',
+        '-bf',
+        '2',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'medium',
+        '-profile:v',
+        'high',
+        '-level',
+        '4.2',
+        '-pix_fmt',
+        'yuv420p',
+        '-crf',
+        '15',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-movflags',
+        '+faststart',
+        outPath
+      );
+
+      await runFfmpeg(ffmpegArgs);
+    } else if (videoId && /^[a-zA-Z0-9_-]{6,32}$/.test(videoId)) {
+      renderMode = 'studio-reel';
+      const frames = await fetchYoutubeKeyframes(videoId, tempFiles);
+      if (frames.length > 0) {
+        await renderVerticalClipFromKeyframes(
+          frames,
+          outPath,
+          duration,
+          targetW,
+          targetH,
+          cropMode,
+          frameFit,
+          assPath
+        );
+      } else {
+        // Guaranteed solid studio canvas fallback if remote thumbnail CDN is offline
+        let vf = `setsar=1`;
+        if (assPath) {
+          const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+          vf += `,ass='${escapedAss}'`;
+        }
+        await runFfmpeg([
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          `color=c=0x111318:s=${targetW}x${targetH}:r=60:d=${duration}`,
+          '-f',
+          'lavfi',
+          '-i',
+          `anullsrc=channel_layout=stereo:sample_rate=48000`,
+          '-vf',
+          vf,
+          '-t',
+          String(duration),
+          '-r',
+          '60',
+          '-vsync',
+          'cfr',
+          '-g',
+          '60',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'medium',
+          '-profile:v',
+          'high',
+          '-level',
+          '4.2',
+          '-pix_fmt',
+          'yuv420p',
+          '-crf',
+          '15',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-movflags',
+          '+faststart',
+          outPath,
+        ]);
+      }
+    } else {
+      return res.status(400).json({ error: 'No valid YouTube ID or source video file provided.' });
+    }
 
     const safeFilename =
       title
@@ -1272,8 +1879,10 @@ app.post('/api/render-clip', async (req, res) => {
         .replace(/(^-|-$)/g, '')
         .slice(0, 48) || 'cutline-short';
 
+    const ratioTag = aspectRatio === '3:4' ? '3x4' : '9x16';
     res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}-9x16.mp4"`);
+    res.setHeader('X-Cutline-Render-Mode', renderMode);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}-${ratioTag}.mp4"`);
     const readStream = fs.createReadStream(outPath);
     readStream.on('close', () => {
       for (const f of tempFiles) {
