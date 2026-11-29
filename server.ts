@@ -1164,7 +1164,10 @@ function hasAudioStream(filePath: string): Promise<boolean> {
   });
 }
 
-async function tryDownloadViaYtdl(videoId: string, destPath: string): Promise<boolean> {
+async function tryDownloadViaYtdl(
+  videoId: string,
+  destPath: string
+): Promise<{ ok: boolean; reason?: string }> {
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1189,10 +1192,11 @@ async function tryDownloadViaYtdl(videoId: string, destPath: string): Promise<bo
       });
       stream.pipe(writeStream);
     });
-    return fs.existsSync(destPath) && fs.statSync(destPath).size > 16 * 1024;
-  } catch {
+    const ok = fs.existsSync(destPath) && fs.statSync(destPath).size > 16 * 1024;
+    return { ok, reason: ok ? undefined : 'Empty ytdl video stream' };
+  } catch (err) {
     fs.rmSync(destPath, { force: true });
-    return false;
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -1201,7 +1205,8 @@ async function tryDownloadViaInnerTube(
   destPath: string,
   startSeconds = 0,
   durationSeconds = 30
-): Promise<{ ok: boolean; alreadyTrimmed: boolean; trimOffset: number }> {
+): Promise<{ ok: boolean; alreadyTrimmed: boolean; trimOffset: number; reason?: string }> {
+  let lastReason = 'InnerTube stream unavailable';
   try {
     const embedRes = await fetch(`https://www.youtube.com/embed/${videoId}`, {
       headers: {
@@ -1288,6 +1293,10 @@ async function tryDownloadViaInnerTube(
         if (!playerRes.ok) continue;
 
         const payload = (await playerRes.json()) as {
+          playabilityStatus?: {
+            status?: string;
+            reason?: string;
+          };
           streamingData?: {
             hlsManifestUrl?: string;
             formats?: Array<{ url?: string; mimeType?: string; height?: number }>;
@@ -1300,6 +1309,12 @@ async function tryDownloadViaInnerTube(
             }>;
           };
         };
+
+        if (payload.playabilityStatus?.status && payload.playabilityStatus.status !== 'OK') {
+          lastReason = `${payload.playabilityStatus.status}${
+            payload.playabilityStatus.reason ? `: ${payload.playabilityStatus.reason}` : ''
+          }`;
+        }
 
         // Prefer HD adaptive video + audio range-streamed via FFmpeg for instant 720p/1080p HD clips
         const adaptiveVideo = (payload.streamingData?.adaptiveFormats || [])
@@ -1419,11 +1434,11 @@ async function tryDownloadViaInnerTube(
         // Try next InnerTube client profile
       }
     }
-  } catch {
-    // Fall through
+  } catch (err) {
+    lastReason = err instanceof Error ? err.message : String(err);
   }
   fs.rmSync(destPath, { force: true });
-  return { ok: false, alreadyTrimmed: false, trimOffset: 0 };
+  return { ok: false, alreadyTrimmed: false, trimOffset: 0, reason: lastReason };
 }
 
 function readJpegDimensions(buf: Buffer): { width: number; height: number } {
@@ -1689,11 +1704,12 @@ app.post('/api/render-clip', async (req, res) => {
       }
     }
 
+    let youtubeDiagnostic = '';
     if (!inputPath && videoId && /^[a-zA-Z0-9_-]{6,32}$/.test(videoId) && !videoId.startsWith('local_')) {
       const dlPath = path.join(UPLOAD_DIR, `yt-${videoId}-${Date.now()}.mp4`);
       tempFiles.push(dlPath);
-      const ytdlOk = await tryDownloadViaYtdl(videoId, dlPath);
-      if (ytdlOk) {
+      const ytdlRes = await tryDownloadViaYtdl(videoId, dlPath);
+      if (ytdlRes.ok) {
         inputPath = dlPath;
       } else {
         const innerRes = await tryDownloadViaInnerTube(videoId, dlPath, start, duration);
@@ -1702,8 +1718,25 @@ app.post('/api/render-clip', async (req, res) => {
           if (innerRes.alreadyTrimmed) {
             effectiveStart = Math.max(0, start - innerRes.trimOffset);
           }
+        } else {
+          youtubeDiagnostic = innerRes.reason || ytdlRes.reason || 'YouTube blocked cloud server IP';
+          console.warn(`[render-clip] YouTube download blocked for ${videoId}:`, {
+            ytdl: ytdlRes.reason,
+            innerTube: innerRes.reason,
+          });
         }
       }
+    }
+
+    if (!inputPath && videoId?.startsWith('local_')) {
+      for (const f of tempFiles) {
+        fs.rmSync(f, { force: true });
+      }
+      return res.status(422).json({
+        code: 'MISSING_LOCAL_SOURCE',
+        error:
+          'Original local video file is no longer cached on this server. Re-attach the source video file in Export & Upload to render MP4.',
+      });
     }
 
     if (!inputPath && !allowReelFallback) {
@@ -1712,8 +1745,10 @@ app.post('/api/render-clip', async (req, res) => {
       }
       return res.status(422).json({
         code: 'NEEDS_LIVE_CAPTURE',
-        error:
-          'YouTube blocked direct server download for this video. Capture the live preview video or attach your source file so the downloaded MP4 matches playback.',
+        diagnostic: youtubeDiagnostic,
+        error: `YouTube blocked direct cloud download (${
+          youtubeDiagnostic || 'bot check on server IP'
+        }). Capture live preview video or attach your source file.`,
       });
     }
 

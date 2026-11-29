@@ -666,12 +666,22 @@ export default function App() {
 
     if (!res.ok) {
       const errData = await safeParseJson<{ code?: string; error?: string }>(res);
+      if (errData.code === 'MISSING_LOCAL_SOURCE') {
+        setActiveProject(project);
+        setSelectedClipId(topClip.id);
+        setView('extractor');
+        throw new Error(
+          errData.error ||
+            'Original video file is not cached on this device. Re-attach the source video in Export & Upload to render MP4.'
+        );
+      }
       if (errData.code === 'NEEDS_LIVE_CAPTURE') {
         setActiveProject(project);
         setSelectedClipId(topClip.id);
         setView('extractor');
         throw new Error(
-          'Opened this clip in the preview studio—click Download Clip there to capture live video playback.'
+          errData.error ||
+            'Opened this clip in the preview studio—click Download Clip there to capture live video playback.'
         );
       }
       throw new Error(errData.error || 'Could not render clip MP4.');

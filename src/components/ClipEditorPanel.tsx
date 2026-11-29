@@ -238,7 +238,19 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
       );
 
       if (!response.ok) {
-        const errData = await safeParseJson<{ code?: string; error?: string }>(response);
+        const errData = await safeParseJson<{
+          code?: string;
+          error?: string;
+          diagnostic?: string;
+        }>(response);
+
+        if (errData.code === 'MISSING_LOCAL_SOURCE') {
+          setTab('export');
+          throw new Error(
+            errData.error ||
+              'Original local video file is not cached on this server. Attach your video file below to render MP4.'
+          );
+        }
 
         // If YouTube blocked server download, capture the exact moving preview player automatically
         if (
@@ -262,9 +274,12 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
           } catch (capErr) {
             const capMsg = capErr instanceof Error ? capErr.message : String(capErr);
             if (capMsg === 'IFRAME_CAPTURE_BLOCKED' || capMsg === 'CAPTURE_UNSUPPORTED') {
+              const reasonDetail = errData.diagnostic
+                ? ` (${errData.diagnostic})`
+                : '';
               setShowCaptureFallbackHelp(true);
               setRenderError(
-                'This embedded preview frame blocks tab capture. Open in a new tab to capture live playback directly, attach your video file, or render a keyframe reel.'
+                `YouTube blocked cloud download${reasonDetail}, and this embedded iframe blocks live tab capture. Open a standalone tab to capture real moving video, or attach your MP4 file.`
               );
               return;
             }
@@ -501,7 +516,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
                   rel="noopener noreferrer"
                   className="px-3 py-1.5 text-xs font-medium bg-[#111318] text-white rounded-lg hover:bg-[#272A34] whitespace-nowrap"
                 >
-                  Open Standalone Tab to Capture
+                  Open Standalone Tab to Capture Video
                 </a>
                 <button
                   type="button"
@@ -515,7 +530,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
                   onClick={() => handleRenderMp4(true)}
                   className="px-3 py-1.5 text-xs font-medium text-[#6B7280] hover:text-[#111318] whitespace-nowrap"
                 >
-                  Render Keyframe Reel Instead
+                  Download Thumbnail Slideshow Only (No Video)
                 </button>
               </div>
             )}
@@ -755,14 +770,14 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
                       rel="noopener noreferrer"
                       className="px-3 py-1.5 text-xs font-medium bg-[#111318] text-white rounded-lg hover:bg-[#272A34] whitespace-nowrap"
                     >
-                      Open Standalone Tab to Capture
+                      Open Standalone Tab to Capture Video
                     </a>
                     <button
                       type="button"
                       onClick={() => handleRenderMp4(true)}
                       className="px-3 py-1.5 text-xs font-medium border border-[#E5E7EB] text-[#6B7280] hover:text-[#111318] rounded-lg whitespace-nowrap"
                     >
-                      Render Keyframe Reel Instead
+                      Download Thumbnail Slideshow Only (No Video)
                     </button>
                   </div>
                 )}

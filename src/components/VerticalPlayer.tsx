@@ -132,6 +132,10 @@ export const VerticalPlayer = forwardRef<VerticalPlayerHandle, VerticalPlayerPro
     const stageMediaRef = useRef<HTMLDivElement | null>(null);
     const ytHostRef = useRef<HTMLDivElement | null>(null);
     const ytPlayerRef = useRef<YTPlayer | null>(null);
+    const ytReadyRef = useRef(false);
+    const ytStateRef = useRef<number>(-1);
+    const ytPlayingListenersRef = useRef<Set<() => void>>(new Set());
+    const ytReadyListenersRef = useRef<Set<() => void>>(new Set());
     const videoElRef = useRef<HTMLVideoElement | null>(null);
     const captureAbortRef = useRef<(() => void) | null>(null);
 
@@ -147,11 +151,15 @@ export const VerticalPlayer = forwardRef<VerticalPlayerHandle, VerticalPlayerPro
       if (localVideoUrl) {
         ytPlayerRef.current?.destroy();
         ytPlayerRef.current = null;
+        ytReadyRef.current = false;
+        ytStateRef.current = -1;
         setYtReady(false);
         return;
       }
 
       let cancelled = false;
+      ytReadyRef.current = false;
+      ytStateRef.current = -1;
       setElapsed(0);
       setIsPlaying(false);
 
@@ -178,16 +186,22 @@ export const VerticalPlayer = forwardRef<VerticalPlayerHandle, VerticalPlayerPro
           events: {
             onReady: () => {
               if (cancelled) return;
+              ytReadyRef.current = true;
               setYtReady(true);
               ytPlayerRef.current?.seekTo(clip.startSeconds, true);
               if (isMuted) ytPlayerRef.current?.mute();
+              ytReadyListenersRef.current.forEach((fn) => fn());
+              ytReadyListenersRef.current.clear();
             },
             onStateChange: (event) => {
               if (cancelled) return;
+              ytStateRef.current = event.data;
               const playingCode = window.YT?.PlayerState?.PLAYING ?? 1;
               const endedCode = window.YT?.PlayerState?.ENDED ?? 0;
               if (event.data === playingCode) {
                 setIsPlaying(true);
+                ytPlayingListenersRef.current.forEach((fn) => fn());
+                ytPlayingListenersRef.current.clear();
               } else if (event.data === endedCode) {
                 ytPlayerRef.current?.seekTo(clip.startSeconds, true);
                 ytPlayerRef.current?.playVideo();
@@ -201,6 +215,8 @@ export const VerticalPlayer = forwardRef<VerticalPlayerHandle, VerticalPlayerPro
 
       return () => {
         cancelled = true;
+        ytReadyRef.current = false;
+        ytStateRef.current = -1;
         ytPlayerRef.current?.destroy();
         ytPlayerRef.current = null;
       };
@@ -515,42 +531,114 @@ export const VerticalPlayer = forwardRef<VerticalPlayerHandle, VerticalPlayerPro
               reject(new Error('Live preview recording failed.'));
             };
 
-            // Seek preview to exact start & start playback
-            setElapsed(0);
-            if (localVideoUrl && videoElRef.current) {
-              videoElRef.current.muted = false;
-              videoElRef.current.currentTime = clip.startSeconds;
-              videoElRef.current.play().catch(() => {});
-              setIsPlaying(true);
-            } else if (ytPlayerRef.current && ytReady) {
-              ytPlayerRef.current.unMute();
-              ytPlayerRef.current.seekTo(clip.startSeconds, true);
-              ytPlayerRef.current.playVideo();
-              setIsPlaying(true);
-            }
+            // Wait for YouTube/HTML5 video to actively enter PLAYING state before recording frames
+            const startPlaybackAndWait = async (): Promise<void> => {
+              setElapsed(0);
+              if (localVideoUrl && videoElRef.current) {
+                const vid = videoElRef.current;
+                vid.muted = false;
+                vid.currentTime = clip.startSeconds;
+                await new Promise<void>((resPlay) => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    vid.removeEventListener('playing', finish);
+                    vid.removeEventListener('seeked', finish);
+                    resPlay();
+                  };
+                  vid.addEventListener('playing', finish);
+                  vid.addEventListener('seeked', finish);
+                  vid.play().catch(() => finish());
+                  window.setTimeout(finish, 2500);
+                });
+                setIsPlaying(true);
+                return;
+              }
 
-            // Slight 350ms settle buffer so YouTube iframe renders first frame before recording starts
-            window.setTimeout(() => {
-              if (aborted) return;
-              recorder.start(500);
-              const startedAt = Date.now();
-              const totalMs = clipDuration * 1000;
+              // Wait up to 6s if YouTube IFrame is still initializing
+              if (!ytReadyRef.current || !ytPlayerRef.current) {
+                setCaptureProgress({ label: 'Waiting for YouTube player to load...', percent: 2 });
+                onProgress?.('Waiting for YouTube player to load...', 2);
+                await new Promise<void>((resReady, rejReady) => {
+                  if (ytReadyRef.current && ytPlayerRef.current) {
+                    resReady();
+                    return;
+                  }
+                  const t = window.setTimeout(() => {
+                    ytReadyListenersRef.current.delete(onReadyCb);
+                    rejReady(new Error('YouTube player did not finish loading in preview.'));
+                  }, 6000);
+                  const onReadyCb = () => {
+                    window.clearTimeout(t);
+                    resReady();
+                  };
+                  ytReadyListenersRef.current.add(onReadyCb);
+                });
+              }
 
-              tickId = window.setInterval(() => {
-                const doneMs = Math.min(totalMs, Date.now() - startedAt);
-                const pct = Math.min(99, Math.max(4, Math.round((doneMs / totalMs) * 100)));
-                const secDone = Math.round(doneMs / 1000);
-                const msg = `Recording live preview (${secDone}s / ${Math.round(clipDuration)}s)...`;
-                setCaptureProgress({ label: msg, percent: pct });
-                onProgress?.(msg, pct);
-              }, 250);
+              const yt = ytPlayerRef.current!;
+              yt.unMute();
+              yt.seekTo(clip.startSeconds, true);
+              yt.playVideo();
 
-              timerId = window.setTimeout(() => {
-                if (recorder.state !== 'inactive') {
-                  recorder.stop();
+              setCaptureProgress({ label: 'Buffering video frames before capture...', percent: 3 });
+              onProgress?.('Buffering video frames before capture...', 3);
+
+              // Wait until YouTube actually enters PLAYING (state === 1) so we don't record a frozen poster
+              await new Promise<void>((resPlaying, rejPlaying) => {
+                const playingCode = window.YT?.PlayerState?.PLAYING ?? 1;
+                if (yt.getPlayerState?.() === playingCode || ytStateRef.current === playingCode) {
+                  resPlaying();
+                  return;
                 }
-              }, totalMs + 250);
-            }, 350);
+                const timeout = window.setTimeout(() => {
+                  ytPlayingListenersRef.current.delete(onPlayCb);
+                  rejPlaying(
+                    new Error(
+                      'YouTube preview did not start playing. Click Play on the preview player first and try again.'
+                    )
+                  );
+                }, 8000);
+                const onPlayCb = () => {
+                  window.clearTimeout(timeout);
+                  resPlaying();
+                };
+                ytPlayingListenersRef.current.add(onPlayCb);
+              });
+
+              // Brief 200ms paint settle AFTER YouTube confirms active PLAYING state
+              await new Promise((r) => window.setTimeout(r, 200));
+            };
+
+            startPlaybackAndWait()
+              .then(() => {
+                if (aborted) return;
+                recorder.start(500);
+                const startedAt = Date.now();
+                const totalMs = clipDuration * 1000;
+
+                tickId = window.setInterval(() => {
+                  const doneMs = Math.min(totalMs, Date.now() - startedAt);
+                  const pct = Math.min(99, Math.max(4, Math.round((doneMs / totalMs) * 100)));
+                  const secDone = Math.round(doneMs / 1000);
+                  const msg = `Recording live preview (${secDone}s / ${Math.round(clipDuration)}s)...`;
+                  setCaptureProgress({ label: msg, percent: pct });
+                  onProgress?.(msg, pct);
+                }, 250);
+
+                timerId = window.setTimeout(() => {
+                  if (recorder.state !== 'inactive') {
+                    recorder.stop();
+                  }
+                }, totalMs + 250);
+              })
+              .catch((playErr) => {
+                if (aborted) return;
+                aborted = true;
+                cleanup();
+                reject(playErr instanceof Error ? playErr : new Error('Could not start playback capture.'));
+              });
           });
         },
       }),
