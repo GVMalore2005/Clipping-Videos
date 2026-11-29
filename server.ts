@@ -1148,19 +1148,60 @@ function runFfmpeg(args: string[]): Promise<void> {
   });
 }
 
-function hasAudioStream(filePath: string): Promise<boolean> {
+interface MediaProbeInfo {
+  hasAudio: boolean;
+  fps: number;
+}
+
+function probeMediaInfo(filePath: string, userAgent?: string): Promise<MediaProbeInfo> {
   return new Promise((resolve) => {
-    const proc = spawn(
-      'ffprobe',
-      ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
-      { stdio: ['ignore', 'pipe', 'ignore'] }
+    const args = ['-v', 'error'];
+    if (userAgent) {
+      args.push('-user_agent', userAgent);
+    }
+    args.push(
+      '-show_entries',
+      'stream=codec_type,r_frame_rate,avg_frame_rate',
+      '-of',
+      'json',
+      filePath
     );
+    const proc = spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
     proc.stdout.on('data', (d) => {
       out += d.toString();
     });
-    proc.on('close', () => resolve(out.trim().length > 0));
-    proc.on('error', () => resolve(false));
+    proc.on('close', () => {
+      try {
+        const parsed = JSON.parse(out) as {
+          streams?: Array<{
+            codec_type?: string;
+            r_frame_rate?: string;
+            avg_frame_rate?: string;
+          }>;
+        };
+        const streams = parsed.streams || [];
+        const hasAudio = streams.some((s) => s.codec_type === 'audio');
+        const videoStream = streams.find((s) => s.codec_type === 'video');
+        let fps = 30;
+        const rateStr = videoStream?.avg_frame_rate && videoStream.avg_frame_rate !== '0/0'
+          ? videoStream.avg_frame_rate
+          : videoStream?.r_frame_rate;
+        if (rateStr && rateStr.includes('/')) {
+          const [num, den] = rateStr.split('/').map(Number);
+          if (num > 0 && den > 0) {
+            const val = num / den;
+            if (Number.isFinite(val) && val >= 10 && val <= 120) {
+              fps = val;
+            }
+          }
+        }
+        resolve({ hasAudio, fps });
+      } catch {
+        resolve({ hasAudio: false, fps: 30 });
+      }
+    });
+    proc.on('error', () => resolve({ hasAudio: false, fps: 30 }));
   });
 }
 
@@ -1200,12 +1241,18 @@ async function tryDownloadViaYtdl(
   }
 }
 
-async function tryDownloadViaInnerTube(
-  videoId: string,
-  destPath: string,
-  startSeconds = 0,
-  durationSeconds = 30
-): Promise<{ ok: boolean; alreadyTrimmed: boolean; trimOffset: number; reason?: string }> {
+interface InnerTubeStreamSource {
+  ok: boolean;
+  videoUrl?: string;
+  audioUrl?: string;
+  userAgent?: string;
+  fps?: number;
+  reason?: string;
+}
+
+async function resolveInnerTubeStream(
+  videoId: string
+): Promise<InnerTubeStreamSource> {
   let lastReason = 'InnerTube stream unavailable';
   try {
     const embedRes = await fetch(`https://www.youtube.com/embed/${videoId}`, {
@@ -1316,7 +1363,7 @@ async function tryDownloadViaInnerTube(
           }`;
         }
 
-        // Prefer HD adaptive video + audio range-streamed via FFmpeg for instant 720p/1080p HD clips
+        // Prefer HD adaptive video + audio range-streamed directly via FFmpeg keyframe seek
         const adaptiveVideo = (payload.streamingData?.adaptiveFormats || [])
           .filter(
             (f) =>
@@ -1329,9 +1376,6 @@ async function tryDownloadViaInnerTube(
         const adaptiveAudio = (payload.streamingData?.adaptiveFormats || [])
           .filter((f) => f.url && f.mimeType?.includes('audio/mp4'))
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-
-        const trimPadStart = Math.max(0, startSeconds - 3);
-        const trimPadDur = durationSeconds + (startSeconds - trimPadStart) + 1;
 
         if (adaptiveVideo?.url && adaptiveAudio?.url) {
           try {
@@ -1348,32 +1392,15 @@ async function tryDownloadViaInnerTube(
               }),
             ]);
             if (vHead.ok && aHead.ok) {
-              await runFfmpeg([
-                '-y',
-                '-user_agent',
-                cfg.userAgent,
-                '-ss',
-                String(trimPadStart),
-                '-i',
-                adaptiveVideo.url,
-                '-user_agent',
-                cfg.userAgent,
-                '-ss',
-                String(trimPadStart),
-                '-i',
-                adaptiveAudio.url,
-                '-t',
-                String(trimPadDur),
-                '-c',
-                'copy',
-                destPath,
-              ]);
-              if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
-                return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
-              }
+              return {
+                ok: true,
+                videoUrl: adaptiveVideo.url,
+                audioUrl: adaptiveAudio.url,
+                userAgent: cfg.userAgent,
+              };
             }
           } catch {
-            fs.rmSync(destPath, { force: true });
+            // Try next format or client
           }
         }
 
@@ -1384,51 +1411,30 @@ async function tryDownloadViaInnerTube(
         const chosenUrl = mp4Formats[0]?.url;
         if (chosenUrl) {
           try {
-            await runFfmpeg([
-              '-y',
-              '-user_agent',
-              cfg.userAgent,
-              '-ss',
-              String(trimPadStart),
-              '-i',
-              chosenUrl,
-              '-t',
-              String(trimPadDur),
-              '-c',
-              'copy',
-              destPath,
-            ]);
-            if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
-              return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
+            const head = await fetch(chosenUrl, {
+              method: 'HEAD',
+              headers: { 'User-Agent': cfg.userAgent },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (head.ok) {
+              return {
+                ok: true,
+                videoUrl: chosenUrl,
+                userAgent: cfg.userAgent,
+              };
             }
           } catch {
-            fs.rmSync(destPath, { force: true });
+            // Try next format or client
           }
         }
 
-        // Try direct HLS segment trim via FFmpeg when iOS client provides HLS manifest
+        // Direct HLS manifest fallback when iOS client provides HLS stream
         if (payload.streamingData?.hlsManifestUrl) {
-          try {
-            await runFfmpeg([
-              '-y',
-              '-user_agent',
-              cfg.userAgent,
-              '-ss',
-              String(trimPadStart),
-              '-i',
-              payload.streamingData.hlsManifestUrl,
-              '-t',
-              String(trimPadDur),
-              '-c',
-              'copy',
-              destPath,
-            ]);
-            if (fs.existsSync(destPath) && fs.statSync(destPath).size > 32 * 1024) {
-              return { ok: true, alreadyTrimmed: true, trimOffset: trimPadStart };
-            }
-          } catch {
-            fs.rmSync(destPath, { force: true });
-          }
+          return {
+            ok: true,
+            videoUrl: payload.streamingData.hlsManifestUrl,
+            userAgent: cfg.userAgent,
+          };
         }
       } catch {
         // Try next InnerTube client profile
@@ -1437,8 +1443,7 @@ async function tryDownloadViaInnerTube(
   } catch (err) {
     lastReason = err instanceof Error ? err.message : String(err);
   }
-  fs.rmSync(destPath, { force: true });
-  return { ok: false, alreadyTrimmed: false, trimOffset: 0, reason: lastReason };
+  return { ok: false, reason: lastReason };
 }
 
 function readJpegDimensions(buf: Buffer): { width: number; height: number } {
@@ -1537,7 +1542,7 @@ async function renderVerticalClipFromKeyframes(
 ): Promise<void> {
   const args: string[] = ['-y'];
   const frameCount = Math.max(1, framePaths.length);
-  const fps = 60;
+  const fps = 30;
   const xfadeDur = frameCount > 1 ? 0.6 : 0;
   const segDur =
     frameCount > 1
@@ -1569,10 +1574,10 @@ async function renderVerticalClipFromKeyframes(
         `[${idx}:v]${stripBarsFilter},split[rawbg${idx}][rawfg${idx}]`
       );
       filterParts.push(
-        `[rawbg${idx}]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:(iw-${targetW})/2:(ih-${targetH})/2,gblur=sigma=28,eq=brightness=-0.16,setsar=1,loop=loop=-1:size=1:start=0,fps=${fps}[bg${idx}]`
+        `[rawbg${idx}]scale=270:480:force_original_aspect_ratio=increase:flags=bilinear,crop=270:480:(iw-270)/2:(ih-480)/2,gblur=sigma=8,eq=brightness=-0.16,scale=${targetW}:${targetH}:flags=bilinear,setsar=1,loop=loop=-1:size=1:start=0,fps=${fps}[bg${idx}]`
       );
       filterParts.push(
-        `[rawfg${idx}]scale=${targetW * 2}:-2:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=5:5:0.45:5:5:0.0,zoompan=z='min(zoom+0.00014,1.05)':x='${anchorZoomX}':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${fgHeight}:fps=${fps},setsar=1[fg${idx}]`
+        `[rawfg${idx}]scale=${targetW * 2}:-2:flags=lanczos,unsharp=3:3:0.35:3:3:0.0,zoompan=z='min(zoom+0.00028,1.05)':x='${anchorZoomX}':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${fgHeight}:fps=${fps},setsar=1[fg${idx}]`
       );
       filterParts.push(
         `[bg${idx}][fg${idx}]overlay=(W-w)/2:(H-h)/2:shortest=1,settb=AVTB,format=yuv420p,setsar=1[v${idx}]`
@@ -1587,7 +1592,7 @@ async function renderVerticalClipFromKeyframes(
           ? `iw-${superW}`
           : `(iw-${superW})/2`;
       filterParts.push(
-        `[${idx}:v]${stripBarsFilter},scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${superW}:${superH}:${cropSuperX}:(ih-${superH})/2,unsharp=5:5:0.45:5:5:0.0,zoompan=z='min(zoom+0.00014,1.05)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${targetH}:fps=${fps},settb=AVTB,format=yuv420p,setsar=1[v${idx}]`
+        `[${idx}:v]${stripBarsFilter},scale=${superW}:${superH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${superW}:${superH}:${cropSuperX}:(ih-${superH})/2,unsharp=3:3:0.35:3:3:0.0,zoompan=z='min(zoom+0.00028,1.05)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${segFrames}:s=${targetW}x${targetH}:fps=${fps},settb=AVTB,format=yuv420p,setsar=1[v${idx}]`
       );
     }
   }
@@ -1626,27 +1631,28 @@ async function renderVerticalClipFromKeyframes(
     '-vsync',
     'cfr',
     '-g',
-    '60',
+    String(fps * 2),
     '-bf',
     '2',
     '-c:v',
     'libx264',
     '-preset',
-    'medium',
+    'fast',
     '-profile:v',
     'high',
     '-level',
-    '4.2',
+    '4.1',
     '-pix_fmt',
     'yuv420p',
     '-crf',
-    '15',
+    '19',
     '-c:a',
     'aac',
     '-b:a',
     '192k',
     '-ar',
     '48000',
+    '-shortest',
     '-movflags',
     '+faststart',
     outPath
@@ -1693,7 +1699,7 @@ app.post('/api/render-clip', async (req, res) => {
     const targetH = aspectRatio === '3:4' ? 1440 : 1920;
 
     let inputPath = '';
-    let effectiveStart = start;
+    let remoteStream: InnerTubeStreamSource | null = null;
 
     if (sourceFileId && /^[a-zA-Z0-9_-]+$/.test(sourceFileId)) {
       const candidate = path.join(UPLOAD_DIR, sourceFileId);
@@ -1712,12 +1718,9 @@ app.post('/api/render-clip', async (req, res) => {
       if (ytdlRes.ok) {
         inputPath = dlPath;
       } else {
-        const innerRes = await tryDownloadViaInnerTube(videoId, dlPath, start, duration);
-        if (innerRes.ok) {
-          inputPath = dlPath;
-          if (innerRes.alreadyTrimmed) {
-            effectiveStart = Math.max(0, start - innerRes.trimOffset);
-          }
+        const innerRes = await resolveInnerTubeStream(videoId);
+        if (innerRes.ok && innerRes.videoUrl) {
+          remoteStream = innerRes;
         } else {
           youtubeDiagnostic = innerRes.reason || ytdlRes.reason || 'YouTube blocked cloud server IP';
           console.warn(`[render-clip] YouTube download blocked for ${videoId}:`, {
@@ -1728,7 +1731,7 @@ app.post('/api/render-clip', async (req, res) => {
       }
     }
 
-    if (!inputPath && videoId?.startsWith('local_')) {
+    if (!inputPath && !remoteStream && videoId?.startsWith('local_')) {
       for (const f of tempFiles) {
         fs.rmSync(f, { force: true });
       }
@@ -1739,7 +1742,7 @@ app.post('/api/render-clip', async (req, res) => {
       });
     }
 
-    if (!inputPath && !allowReelFallback) {
+    if (!inputPath && !remoteStream && !allowReelFallback) {
       for (const f of tempFiles) {
         fs.rmSync(f, { force: true });
       }
@@ -1768,8 +1771,14 @@ app.post('/api/render-clip', async (req, res) => {
 
     let renderMode = 'stream';
 
-    if (inputPath) {
-      const inputHasAudio = await hasAudioStream(inputPath);
+    if (inputPath || remoteStream?.videoUrl) {
+      const videoSource = inputPath || remoteStream!.videoUrl!;
+      const streamUserAgent = remoteStream?.userAgent;
+      const probeInfo = await probeMediaInfo(videoSource, streamUserAgent);
+      const targetFps = probeInfo.fps > 32 ? 60 : 30;
+      const hasSplitRemoteAudio = Boolean(remoteStream?.videoUrl && remoteStream?.audioUrl);
+      const inputHasAudio = hasSplitRemoteAudio || probeInfo.hasAudio;
+
       const cropX =
         cropMode === 'left'
           ? '0'
@@ -1777,64 +1786,81 @@ app.post('/api/render-clip', async (req, res) => {
           ? `iw-${targetW}`
           : `(iw-${targetW})/2`;
 
-      let vf =
+      // High-quality keyframe input seek (-ss before -i + -accurate_seek) + PTS reset ensures zero frozen/slideshow frames
+      const ffmpegArgs: string[] = ['-y'];
+      const seekSec = start.toFixed(3);
+
+      if (hasSplitRemoteAudio && remoteStream) {
+        if (streamUserAgent) ffmpegArgs.push('-user_agent', streamUserAgent);
+        if (start > 0) ffmpegArgs.push('-ss', seekSec);
+        ffmpegArgs.push('-accurate_seek', '-i', remoteStream.videoUrl!);
+
+        if (streamUserAgent) ffmpegArgs.push('-user_agent', streamUserAgent);
+        if (start > 0) ffmpegArgs.push('-ss', seekSec);
+        ffmpegArgs.push('-accurate_seek', '-i', remoteStream.audioUrl!);
+      } else {
+        if (streamUserAgent) ffmpegArgs.push('-user_agent', streamUserAgent);
+        if (start > 0) ffmpegArgs.push('-ss', seekSec);
+        ffmpegArgs.push('-accurate_seek', '-i', videoSource);
+        if (!inputHasAudio) {
+          ffmpegArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+        }
+      }
+
+      const videoChainBase = `[0:v]setpts=PTS-STARTPTS`;
+      let filterComplex =
         frameFit === 'fit'
-          ? `fps=60,split[bg][fg];[bg]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:(iw-${targetW})/2:(ih-${targetH})/2,gblur=sigma=28,eq=brightness=-0.16,setsar=1[bgv];[fg]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,unsharp=3:3:0.35:3:3:0.0,setsar=1[fgv];[bgv][fgv]overlay=(W-w)/2:(H-h)/2,setsar=1`
-          : `fps=60,scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=${targetW}:${targetH}:${cropX}:(ih-${targetH})/2,unsharp=3:3:0.35:3:3:0.0,setsar=1`;
+          ? `${videoChainBase},split[bg][fg];[bg]scale=270:480:force_original_aspect_ratio=increase:flags=bilinear,crop=270:480:(iw-270)/2:(ih-480)/2,gblur=sigma=8,eq=brightness=-0.16,scale=${targetW}:${targetH}:flags=bilinear,setsar=1[bgv];[fg]scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease:flags=lanczos,unsharp=3:3:0.35:3:3:0.0,setsar=1[fgv];[bgv][fgv]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${targetFps},format=yuv420p,setsar=1`
+          : `${videoChainBase},scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${targetW}:${targetH}:${cropX}:(ih-${targetH})/2,unsharp=3:3:0.35:3:3:0.0,fps=${targetFps},format=yuv420p,setsar=1`;
 
       if (assPath) {
         const escapedAss = assPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-        vf += `,ass='${escapedAss}'`;
+        filterComplex += `,ass='${escapedAss}'`;
       }
+      filterComplex += `[vout]`;
 
-      // Coarse + accurate seek prevents broken/frozen P-frames at trim start
-      const coarseSeek = effectiveStart > 3 ? effectiveStart - 3 : 0;
-      const fineSeek = effectiveStart - coarseSeek;
-      const ffmpegArgs: string[] = ['-y'];
-      if (coarseSeek > 0) {
-        ffmpegArgs.push('-ss', String(coarseSeek), '-i', inputPath, '-ss', String(fineSeek));
-      } else {
-        ffmpegArgs.push('-i', inputPath, '-ss', String(fineSeek));
-      }
-      if (!inputHasAudio) {
-        ffmpegArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-      }
+      const audioMap = hasSplitRemoteAudio ? '1:a:0' : inputHasAudio ? '0:a:0' : '1:a:0';
 
       ffmpegArgs.push(
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[vout]',
+        '-map',
+        audioMap,
         '-t',
         String(duration),
-        '-vf',
-        vf,
-        '-map',
-        '0:v:0',
-        '-map',
-        inputHasAudio ? '0:a:0' : '1:a:0',
         '-r',
-        '60',
+        String(targetFps),
         '-vsync',
         'cfr',
         '-g',
-        '60',
+        String(targetFps * 2),
+        '-keyint_min',
+        String(targetFps),
+        '-sc_threshold',
+        '0',
         '-bf',
         '2',
         '-c:v',
         'libx264',
         '-preset',
-        'medium',
+        'fast',
         '-profile:v',
         'high',
         '-level',
-        '4.2',
+        '4.1',
         '-pix_fmt',
         'yuv420p',
         '-crf',
-        '15',
+        '19',
         '-c:a',
         'aac',
         '-b:a',
         '192k',
         '-ar',
         '48000',
+        '-shortest',
         '-movflags',
         '+faststart',
         outPath

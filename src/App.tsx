@@ -558,7 +558,7 @@ export default function App() {
     });
 
     setIsUploadingSource(true);
-    setSourceUploadLabel('Uploading captured clip for 60fps MP4 encoding...');
+    setSourceUploadLabel('Uploading captured clip for MP4 encoding...');
     try {
       const uploaded = await uploadSourceInChunks(recordedFile, (prog) => {
         setSourceUploadLabel(prog.label);

@@ -188,7 +188,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
   const handleRenderMp4 = async (allowReelFallback = false) => {
     setIsRendering(true);
     setRenderError(null);
-    setRenderStatus('Encoding 60fps high-quality MP4...');
+    setRenderStatus('Encoding smooth HD MP4...');
     setShowCaptureFallbackHelp(false);
 
     try {
@@ -262,7 +262,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
           try {
             const capturedId = await onCaptureLivePreview(activeClip);
             if (capturedId) {
-              setRenderStatus('Encoding captured preview at 60fps...');
+              setRenderStatus('Encoding captured preview MP4...');
               response = await requestRender(capturedId, true, false);
               if (!response.ok) {
                 const retryErr = await safeParseJson<{ error?: string }>(response);
@@ -476,7 +476,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
                     ? renderStatus
                     : renderError
                     ? renderError
-                    : `${aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} 60fps ${
+                    : `${aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} smooth ${
                         frameFit === 'fit' ? 'clear fit' : 'full-bleed crop'
                       } MP4 with synced captions`}
                 </p>
@@ -731,7 +731,7 @@ export const ClipEditorPanel: React.FC<ClipEditorPanelProps> = ({
                   Render Watermark-Free {aspectRatio} MP4
                 </h4>
                 <p className="text-xs text-[#6B7280] mt-0.5">
-                  Outputs smooth 60fps {aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} (
+                  Outputs smooth {aspectRatio === '3:4' ? '1080×1440' : '1080×1920'} (
                   {frameFit === 'fit' ? 'Clear Fit' : 'Fill Crop'}) MP4 ({formatClock(activeClip.startSeconds)}–
                   {formatClock(activeClip.endSeconds)}) with zero logo or watermark overlay.
                 </p>
